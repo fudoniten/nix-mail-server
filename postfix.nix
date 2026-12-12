@@ -536,9 +536,6 @@ in {
         # never read. Clients configured for SMTPS got a dead port.
         # RFC 8314 prefers 465 over 587, so this is the one to have working.
         enableSubmissions = true;
-        # useSrs = true;
-
-        # dnsBlacklists = cfg.blacklist.dns;
 
         mapFiles = let
           writeEntries = filename: entries:
