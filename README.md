@@ -494,12 +494,12 @@ swaks --to user@example.com \
    container ports bypass `networking.firewall`, so `metrics-port` (5034) is
    reachable from anywhere the host is. See the Monitoring section.
 
-2. **fail2ban probably does not work here**, even when `fail2ban.enable` is set.
-   The jails match on `_SYSTEMD_UNIT=postfix.service`, but Postfix and Dovecot
-   run in containers and their logs reach the journal tagged with the container
-   runtime's unit instead; and bans land in `INPUT`, which DNAT'd container
-   traffic bypasses. `fail2ban-client status postfix-sasl` showing zero matches
-   over a period when the logs show failed logins confirms it.
+2. **(Fixed, verify after deploy.)** fail2ban used to match nothing: the
+   jails read the host journal, but Postfix and Dovecot log to their own
+   containers' journals, and bans landed in `INPUT`, which DNAT'd container
+   traffic bypasses. The containers now write their journals to
+   `<state-directory>/journal/{smtp,imap}`, the jails read those, and bans go
+   into `FORWARD`. See TODO.md item 2.
 
 3. **(Resolved.)** The internal secrets used to default to build-seed-derived
    passwords in the world-readable Nix store. They are now required runtime
