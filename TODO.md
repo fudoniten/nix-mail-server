@@ -34,20 +34,23 @@ can be torn. Test a restore.
 
 ### 2. Intrusion prevention — PARTIAL, verify
 
-fail2ban has jails for Postfix SASL and Dovecot auth, but probably matches
-nothing:
+The jails used to match nothing (container logs never reached the host
+journal, `postfix-sasl` is not a filter in fail2ban 1.1, the stock dovecot
+filter predates 2.4's log format, and bans in `INPUT` miss DNAT'd traffic).
+Now:
 
-1. The jails use `backend = "systemd"` and match
-   `_SYSTEMD_UNIT=postfix.service`. Postfix and Dovecot run in containers, so
-   their logs reach the host journal tagged with the container runtime's unit
-   and `CONTAINER_NAME` instead.
-2. Bans go into `INPUT`. Traffic to published container ports is DNAT'd and
-   bypasses that chain; it needs `DOCKER-USER` or the netavark equivalent.
+- the smtp and imap containers keep their journal in
+  `<state-directory>/journal/{smtp,imap}` (machine id pinned, 256M cap), and
+  the jails read it with `backend = systemd[journalpath=...]`;
+- `mail-smtp-auth` uses `postfix[mode=auth]`; `mail-imap-auth` uses a small
+  2.4-aware filter defined in mail-server.nix;
+- bans go into `FORWARD`, assuming the iptables banaction.
 
-To verify: `fail2ban-client status postfix-sasl` after a period in which the
-logs show failed logins. Zero matches confirms (1). If broken, either fix log
-matching and the ban chain, or drop fail2ban rather than leave apparent
-protection in place.
+To verify on the host: `journalctl -D <state-directory>/journal/imap -u
+dovecot` shows real client addresses in `rip=`, and
+`fail2ban-client status mail-imap-auth` counts failures after a bad login
+from outside. If `rip=` shows a podman gateway address instead, the ports are
+going through a userland proxy and banning by IP will not work.
 
 ### 6. Monitoring alerts — OPEN
 

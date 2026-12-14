@@ -80,6 +80,22 @@ let
   oauth2Volumes = optional cfg.oauth2.enable
     "${dovecotOauth2ConfigPath}:/run/dovecot2/conf.d/oauth2.conf.ext:ro";
 
+  # Host directory holding a container's journal, read by the fail2ban
+  # jails. Only mounted when fail2ban is on.
+  fail2banJournal = container: "${cfg.state-directory}/journal/${container}";
+  fail2banVolumes = container:
+    optional cfg.fail2ban.enable "${fail2banJournal container}:/var/log/journal";
+
+  # Inside the container: keep the journal small, and pin the machine id.
+  # Without a fixed /etc/machine-id, systemd takes the container's id from
+  # podman, which changes on every recreate and would leave a new
+  # /var/log/journal/<id> directory behind each time.
+  fail2banJournalConfig = container: optionalAttrs cfg.fail2ban.enable {
+    environment.etc.machine-id.text =
+      substring 0 32 (builtins.hashString "sha256" "mail-server-${container}") + "\n";
+    services.journald.extraConfig = "SystemMaxUse=256M";
+  };
+
   # "https://host/path" -> [ "https" "host/path" ], so the client
   # credentials can be spliced in as URL userinfo at start-up.
   introspectionUrlParts =
@@ -630,6 +646,11 @@ in {
       # postfix-setup for postfix), the same way the mail directory works.
       "d ${cfg.state-directory}/redis              0700 - - - -"
       "d ${cfg.state-directory}/postfix            0700 - - - -"
+    ] ++ optionals cfg.fail2ban.enable [
+      "d ${cfg.state-directory}/journal            0700 - - - -"
+      "d ${fail2banJournal "smtp"}                 0755 - - - -"
+      "d ${fail2banJournal "imap"}                 0755 - - - -"
+    ] ++ [
       # Secret directories for container mounts. assembleMailSecrets
       # writes directly to these -- nothing left here needs a "C+" copy
       # rule the way the legacy host-secrets pipeline used.
@@ -665,31 +686,49 @@ in {
       };
     };
 
-    # Fail2ban configuration for brute force protection
+    # Fail2ban for SMTP AUTH and IMAP login brute force.
+    #
+    # Postfix and Dovecot run in containers with their own systemd, so their
+    # logs never reach the host journal. Instead each container writes its
+    # journal to a host directory (`fail2banJournal`, mounted at
+    # /var/log/journal below) and the jails read that directory directly.
+    #
+    # Mail ports are published, i.e. DNAT'd into the containers, so that
+    # traffic goes through FORWARD and never touches INPUT. Bans go into
+    # FORWARD for that reason. This assumes the iptables banaction (the
+    # NixOS default unless networking.nftables is on).
     services.fail2ban = mkIf cfg.fail2ban.enable {
       enable = true;
-      maxretry = cfg.fail2ban.maxretry;
-      bantime = "${toString cfg.fail2ban.bantime}";
 
-      jails = {
-        # Postfix SMTP authentication failures
-        postfix-sasl.settings = {
+      jails = let
+        mailJail = container: filter: {
           enabled = true;
-          filter = "postfix-sasl";
-          port = "smtp,submission,submissions";
-          logpath = "/var/log/journal";
-          backend = "systemd";
-          findtime = "${toString cfg.fail2ban.findtime}";
+          inherit filter;
+          backend = ''systemd[journalpath="${fail2banJournal container}"]'';
+          port = "smtp,submission,submissions,imap,imaps";
+          chain = "FORWARD";
+          maxretry = toString cfg.fail2ban.maxretry;
+          bantime = toString cfg.fail2ban.bantime;
+          findtime = toString cfg.fail2ban.findtime;
         };
+      in {
+        mail-smtp-auth.settings = mailJail "smtp" "postfix[mode=auth]";
 
-        # Dovecot IMAP/POP3 authentication failures
-        dovecot.settings = {
-          enabled = true;
-          filter = "dovecot";
-          port = "imap,imaps,pop3,pop3s";
-          logpath = "/var/log/journal";
-          backend = "systemd";
-          findtime = "${toString cfg.fail2ban.findtime}";
+        # fail2ban 1.1.0's stock dovecot filter predates Dovecot 2.4's
+        # "Login aborted: ... (auth_failed):" lines, so it matches nothing
+        # here. This is its login-summary rule, loosened for 2.4. Tested
+        # with fail2ban-regex against upstream's 2.3 and 2.4 sample logs.
+        mail-imap-auth = {
+          settings = mailJail "imap" "mail-imap-auth";
+          filter.Definition = {
+            failregex = concatStrings [
+              "^.*\\b(?:imap|pop3|submission|managesieve)-login: (?:Info: )?"
+              "(?:Login aborted|Aborted login|Disconnected|Remote closed connection|Client has quit the connection)"
+              "\\b.* \\((?:auth failed, \\d+ attempts(?: in \\d+ secs)?|tried to use (?:disabled|disallowed) \\S+ auth)\\)"
+              "[^:]*: (?:user=<[^>]*>, )?(?:method=\\S+, )?rip=<ADDR>(?:,|\\s*$)"
+            ];
+            journalmatch = "_SYSTEMD_UNIT=dovecot.service";
+          };
         };
       };
     };
@@ -736,7 +775,7 @@ in {
                 # whenever the container was recreated, which is most
                 # rebuilds. No bounce, no log line naming what was lost.
                 "${cfg.state-directory}/postfix:/var/lib/postfix"
-              ] ++ oauth2Volumes;
+              ] ++ oauth2Volumes ++ fail2banVolumes "smtp";
               ports = [ "25:25" "587:587" "465:465" ];
               depends_on = [ "imap" "ldap-proxy" ];
             };
@@ -747,7 +786,7 @@ in {
                 # directly for SASL and never touches fudo.mail.dovecot, so
                 # importing dovecot.nix here added an options tree nothing
                 # in this container sets.
-                imports = [ ./postfix.nix ];
+                imports = [ ./postfix.nix (fail2banJournalConfig "smtp") ];
 
                 boot.tmp.useTmpfs = true;
                 system.nssModules = lib.mkForce [ ];
@@ -825,13 +864,13 @@ in {
                 "${cfg.imap.ssl-directory}:/run/certs/imap:ro"
                 "${cfg.state-directory}/dovecot-dhparams:/var/lib/dhparams"
                 "${cfg.state-directory}/mail:/mail"
-              ] ++ oauth2Volumes;
+              ] ++ oauth2Volumes ++ fail2banVolumes "imap";
               depends_on = [ "antispam" "ldap-proxy" ];
             };
             nixos = {
               useSystemd = true;
               configuration = {
-                imports = [ ./dovecot.nix ];
+                imports = [ ./dovecot.nix (fail2banJournalConfig "imap") ];
                 boot.tmp.useTmpfs = true;
                 system.nssModules = lib.mkForce [ ];
                 networking.firewall.enable = false;
