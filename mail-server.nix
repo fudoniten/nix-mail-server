@@ -384,6 +384,26 @@ in {
         description = "Time window in seconds to count failures.";
         default = 600; # 10 minutes
       };
+
+      # A second, slower tier on the same logs, for guessers who pace
+      # themselves under the first one.
+      long = {
+        maxretry = mkOption {
+          type = int;
+          description = "Failures before a long ban.";
+          default = 25;
+        };
+        findtime = mkOption {
+          type = int;
+          description = "Window in seconds for the long tier.";
+          default = 10800; # 3 hours
+        };
+        bantime = mkOption {
+          type = int;
+          description = "Long ban duration in seconds.";
+          default = 259200; # 3 days
+        };
+      };
     };
 
     ldap = {
@@ -701,25 +721,30 @@ in {
       enable = true;
 
       jails = let
-        mailJail = container: filter: {
+        mailJail = tier: container: filter: {
           enabled = true;
           inherit filter;
           backend = ''systemd[journalpath="${fail2banJournal container}"]'';
           port = "smtp,submission,submissions,imap,imaps";
           chain = "FORWARD";
-          maxretry = toString cfg.fail2ban.maxretry;
-          bantime = toString cfg.fail2ban.bantime;
-          findtime = toString cfg.fail2ban.findtime;
+          maxretry = toString tier.maxretry;
+          bantime = toString tier.bantime;
+          findtime = toString tier.findtime;
         };
+        short = cfg.fail2ban;
+        long = cfg.fail2ban.long;
       in {
-        mail-smtp-auth.settings = mailJail "smtp" "postfix[mode=auth]";
+        mail-smtp-auth.settings = mailJail short "smtp" "postfix[mode=auth]";
+        mail-smtp-auth-long.settings = mailJail long "smtp" "postfix[mode=auth]";
+        # Reuses the filter file defined by mail-imap-auth below.
+        mail-imap-auth-long.settings = mailJail long "imap" "mail-imap-auth";
 
         # fail2ban 1.1.0's stock dovecot filter predates Dovecot 2.4's
         # "Login aborted: ... (auth_failed):" lines, so it matches nothing
         # here. This is its login-summary rule, loosened for 2.4. Tested
         # with fail2ban-regex against upstream's 2.3 and 2.4 sample logs.
         mail-imap-auth = {
-          settings = mailJail "imap" "mail-imap-auth";
+          settings = mailJail short "imap" "mail-imap-auth";
           filter.Definition = {
             failregex = concatStrings [
               "^.*\\b(?:imap|pop3|submission|managesieve)-login: (?:Info: )?"
